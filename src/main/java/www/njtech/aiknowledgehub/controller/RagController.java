@@ -38,7 +38,10 @@ public class RagController {
             throw new IllegalStateException("未读到环境变量 LLM_API_KEY，请检查 Run Configurations");
         }
         String baseUrl = "https://ws-17xkduv166e370qz.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
-        String dbPassword = "password123";
+        String dbPassword = System.getenv("PG_PASSWORD");
+        if (dbPassword == null || dbPassword.isBlank()) {
+            throw new IllegalStateException("未读到环境变量 PG_PASSWORD，请检查 Run Configurations");
+        }
 
         this.chatModel = OpenAiChatModel.builder()
                 .baseUrl(baseUrl)
