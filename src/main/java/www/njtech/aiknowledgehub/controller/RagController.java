@@ -15,6 +15,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -91,6 +94,37 @@ public class RagController {
                 "chunksStored", segments.size()
         );
     }
+    @PostMapping("/ingest/file")
+    public Map<String, Object> ingestFile(@RequestParam("file") MultipartFile file) throws IOException {
+        if (file==null || file.isEmpty()) {
+            return Map.of("status", "error", "message", "file 不能为空");
+        }
+        String fileName=file.getOriginalFilename();
+        if(fileName==null || fileName.isBlank()){
+            return Map.of("status", "error", "message", "file 不能为空");
+        }
+        String lowername=fileName.toLowerCase();
+        if(!lowername.endsWith(".txt") && !lowername.endsWith(".md")){
+            return Map.of("status", "error", "message", "file 格式错误，仅支持 txt 或 md 格式");
+        }
+        String content=new String(file.getBytes(), StandardCharsets.UTF_8);
+        if (content.isBlank()){
+            return Map.of("status", "error", "message", "file 内容为空");
+        }
+        List<String> chunks = chunkText(content, 300, 50);
+        List<TextSegment> segments = new ArrayList<>();
+        for(String chunk:chunks){
+            segments.add(TextSegment.from(chunk, Metadata.from("source", fileName)));
+        }
+        List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
+        embeddingStore.addAll(embeddings, segments);
+        return Map.of(
+                "status", "ok",
+                "source", fileName,
+                "charcount", content.length(),
+                "chunksStored", segments.size()
+        );
+    }
 
     // ② 问答接口：问题转向量 -> 召回 Top-3 -> 拼进 Prompt 调 qwen3.7-plus
     @GetMapping("/ask")
@@ -101,10 +135,19 @@ public class RagController {
         EmbeddingSearchRequest searchRequest = EmbeddingSearchRequest.builder()
                 .queryEmbedding(queryEmbedding)
                 .maxResults(3)
+                .minScore(0.7)
                 .build();
 
         EmbeddingSearchResult<TextSegment> result = embeddingStore.search(searchRequest);
         List<EmbeddingMatch<TextSegment>> matches = result.matches();
+        // 【改动 2】：短路门卫——如果一条过线的片段都没有，直接返回“未找到”，根本不去调 chatModel
+        if (matches.isEmpty()) {
+            Map<String, Object> emptyResp = new LinkedHashMap<>();
+            emptyResp.put("question", question);
+            emptyResp.put("answer", "当前知识库中未找到相关依据");
+            emptyResp.put("matches", List.of());
+            return emptyResp;
+        }
 
         StringBuilder context = new StringBuilder();
         List<Map<String, Object>> sources = new ArrayList<>();
