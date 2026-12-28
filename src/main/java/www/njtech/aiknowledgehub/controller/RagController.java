@@ -19,6 +19,12 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
+import org.springframework.beans.factory.annotation.Value;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,17 +34,60 @@ import java.util.Map;
 @RequestMapping("/ai/rag")
 public class RagController {
 
+
     private final OpenAiChatModel chatModel;
     private final OpenAiEmbeddingModel embeddingModel;
     private final PgVectorEmbeddingStore embeddingStore;
 
-    public RagController() {
+    private final String jdbcUrl;
+    private final String dbUser;
+    private final String dbPassword;
+    private final String tableName;
+    private final int chunkSize;
+    private final int chunkOverlap;
+    private final double minScore;
+    private final int maxResults;
+
+    public RagController(@Value("${rag.pg.host}") String host,
+                         @Value("${rag.pg.port}") int port,
+                         @Value("${rag.pg.database}") String database,
+                         @Value("${rag.pg.user}") String dbUser,
+                         @Value("${rag.pg.password}") String dbPassword,
+                         @Value("${rag.pg.table}") String tableName,
+                         @Value("${rag.pg.dimension}") int dimension,
+                         @Value("${rag.chunk.size}") int chunkSize,
+                         @Value("${rag.chunk.overlap}") int chunkOverlap,
+                         @Value("${rag.search.min-score}") double minScore,
+                         @Value("${rag.search.max-results}") int maxResults
+    ) {
+        // 防一手没配 PG_PASSWORD 或配成空串
+        if (dbPassword == null || dbPassword.isBlank()) {
+            throw new IllegalStateException("未读到环境变量 PG_PASSWORD，请检查 Run Configurations");
+        }
+
+        // 存起来供 deleteBySource / ingestFile / ask 使用
+        this.jdbcUrl = "jdbc:postgresql://" + host + ":" + port + "/" + database;
+        this.dbUser = dbUser;
+        this.dbPassword = dbPassword;
+        this.tableName = tableName;
+        this.chunkSize = chunkSize;
+        this.chunkOverlap = chunkOverlap;
+        this.minScore = minScore;
+        this.maxResults = maxResults;
+
+        // 下面保留你原来的 embeddingModel / chatModel 初始化代码不变
+        // 原来构建 embeddingStore 的地方，把写死的 "localhost"、5432、"ai_rag"、"postgres"、dbPassword、"kb_embeddings"、1024
+        // 分别换成 host、port、database、dbUser、dbPassword、tableName、dimension 即可
+
+
+
+
         String apiKey = System.getenv("LLM_API_KEY");
         if (apiKey == null || apiKey.isBlank()) {
             throw new IllegalStateException("未读到环境变量 LLM_API_KEY，请检查 Run Configurations");
         }
         String baseUrl = "https://ws-17xkduv166e370qz.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
-        String dbPassword = System.getenv("PG_PASSWORD");
+         dbPassword = System.getenv("PG_PASSWORD");
         if (dbPassword == null || dbPassword.isBlank()) {
             throw new IllegalStateException("未读到环境变量 PG_PASSWORD，请检查 Run Configurations");
         }
@@ -49,24 +98,24 @@ public class RagController {
                 .modelName("qwen3.7-plus")
                 .build();
 
-        // qwen3.7-text-embedding：默认 1024 维，单次批量上限 20 条
+        // qwen3.7-text-embedding：默认 dimension 维，单次批量上限 20 条
         this.embeddingModel = OpenAiEmbeddingModel.builder()
                 .baseUrl(baseUrl)
                 .apiKey(apiKey)
                 .modelName("qwen3.7-text-embedding")
-                .dimensions(1024)
+                .dimensions(dimension)
                 .maxSegmentsPerBatch(20)
                 .build();
 
-        // 自动在 ai_rag 库里建表 kb_embeddings（维度必须与上面 1024 严格一致）
+        // 自动在 ai_rag 库里建表 kb_embeddings（维度必须与上面 dimension 严格一致）
         this.embeddingStore = PgVectorEmbeddingStore.builder()
-                .host("localhost")
-                .port(5432)
-                .database("ai_rag")
-                .user("postgres")
+                .host(host)
+                .port(port)
+                .database(database)
+                .user(dbUser)
                 .password(dbPassword)
-                .table("kb_embeddings")
-                .dimension(1024)
+                .table(tableName)
+                .dimension(dimension)
                 .createTable(true)
                 .build();
     }
@@ -82,13 +131,14 @@ public class RagController {
         }
         String source = (req.source() == null || req.source().isBlank()) ? "manual-note" : req.source();
 
-        List<String> chunks = chunkText(req.text(), 300, 50);
+        List<String> chunks = chunkText(req.text(), chunkSize, chunkOverlap);
         List<TextSegment> segments = new ArrayList<>();
         for (String chunk : chunks) {
             segments.add(TextSegment.from(chunk, Metadata.from("source", source)));
         }
 
         List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
+        int deletedOldChunks = deleteBySource(source);
         embeddingStore.addAll(embeddings, segments);
 
         return Map.of(
@@ -97,6 +147,8 @@ public class RagController {
                 "chunksStored", segments.size()
         );
     }
+
+    // ③ 录入文件接口：上传 txt 或 md 文件 -> 切块 -> 调 Embedding 转 1024 维向量 -> 存入 pgvector
     @PostMapping("/ingest/file")
     public Map<String, Object> ingestFile(@RequestParam("file") MultipartFile file) throws IOException {
         if (file==null || file.isEmpty()) {
@@ -119,12 +171,16 @@ public class RagController {
         for(String chunk:chunks){
             segments.add(TextSegment.from(chunk, Metadata.from("source", fileName)));
         }
+        // 把 deleteBySource 放在 embedAll 后面，而不是刚进来就先删——万一你上传中途百炼 API 超时了，库里原来的有效旧版本不会被误清空。
         List<Embedding> embeddings = embeddingModel.embedAll(segments).content();
+        int deletedOldChunks = deleteBySource(fileName);
         embeddingStore.addAll(embeddings, segments);
+
         return Map.of(
                 "status", "ok",
                 "source", fileName,
                 "charcount", content.length(),
+                "deletedOldChunks", deletedOldChunks,
                 "chunksStored", segments.size()
         );
     }
@@ -137,8 +193,8 @@ public class RagController {
         // 首轮先不设 minScore 门槛，方便直接看到真实得分分布
         EmbeddingSearchRequest searchRequest = EmbeddingSearchRequest.builder()
                 .queryEmbedding(queryEmbedding)
-                .maxResults(3)
-                .minScore(0.7)
+                .maxResults(maxResults)
+                .minScore(minScore)
                 .build();
 
         EmbeddingSearchResult<TextSegment> result = embeddingStore.search(searchRequest);
@@ -184,6 +240,23 @@ public class RagController {
         resp.put("answer", answer);
         resp.put("matches", sources);
         return resp;
+    }
+
+    // ④ 按来源文件名删掉旧切片（实现“同名重传直接覆盖”）
+    private int deleteBySource(String source) {
+        // metadata 列是 json 类型，->> 'source' 的意思是“把 json 里的 source 字段当纯文本掏出来比对”
+        String sql = "DELETE FROM " + tableName + " WHERE metadata->>'source' = ?";
+
+        // try (...) 是 try-with-resources，用完数据库连接会自动关闭，不用手动 close 防止泄漏
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, dbUser, dbPassword);
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+
+            // 用 ? 占位符传用户上传的文件名，既防止 SQL 注入，又能安全处理文件名里的特殊符号
+            ps.setString(1, source);
+            return ps.executeUpdate(); // 返回一共删掉了几条旧记录
+        } catch (SQLException e) {
+            throw new RuntimeException("清理旧文档切片失败: " + source, e);
+        }
     }
 
     // 纯 Java 滑动窗口切块（chunkSize = 切块字符数，overlap = 相邻块重叠字符数）

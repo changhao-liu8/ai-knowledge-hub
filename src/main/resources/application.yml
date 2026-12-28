@@ -1,0 +1,15 @@
+rag:
+  pg:
+    host: localhost
+    port: 5432
+    database: ai_rag
+    user: postgres
+    password: ${PG_PASSWORD}
+    table: kb_embeddings
+    dimension: 1024
+  chunk:
+    size: 300
+    overlap: 50
+  search:
+    min-score: 0.70
+    max-results: 3
