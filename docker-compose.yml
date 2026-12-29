@@ -1,0 +1,29 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: my-pgvector
+    environment:
+      POSTGRES_DB: ai_rag
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    restart: unless-stopped
+
+  # 预留给后续问答缓存（接入 Redis 后取消下方注释即可）
+  # redis:
+  #   image: redis:7.0
+  #   container_name: my-redis
+  #   ports:
+  #     - "6379:6379"
+  #   volumes:
+  #     - redisdata:/data
+  #   restart: unless-stopped
+
+volumes:
+  pgdata:
+  # redisdata:
+  
