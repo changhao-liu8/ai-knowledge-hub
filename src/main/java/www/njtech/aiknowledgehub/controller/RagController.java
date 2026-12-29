@@ -1,6 +1,7 @@
 package www.njtech.aiknowledgehub.controller;
 
 import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.document.parser.apache.tika.ApacheTikaDocumentParser;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.openai.OpenAiChatModel;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -158,13 +160,22 @@ public class RagController {
         if(fileName==null || fileName.isBlank()){
             return Map.of("status", "error", "message", "file 不能为空");
         }
-        String lowername=fileName.toLowerCase();
-        if(!lowername.endsWith(".txt") && !lowername.endsWith(".md")){
-            return Map.of("status", "error", "message", "file 格式错误，仅支持 txt 或 md 格式");
+        String lowerName = fileName.toLowerCase();
+        String content;
+        if (lowerName.endsWith(".txt") || lowerName.endsWith(".md")) {
+            content = new String(file.getBytes(), StandardCharsets.UTF_8);
+        } else if (lowerName.endsWith(".pdf") || lowerName.endsWith(".docx")) {
+            // 万能拆箱器：自动识别 PDF / Word 并抽出纯文本
+            ApacheTikaDocumentParser parser = new ApacheTikaDocumentParser();
+            try (InputStream is = file.getInputStream()) {
+                content = parser.parse(is).text();
+            }
+        } else {
+            return Map.of("status", "error", "message", "仅支持 .txt / .md / .pdf / .docx 文件");
         }
-        String content=new String(file.getBytes(), StandardCharsets.UTF_8);
-        if (content.isBlank()){
-            return Map.of("status", "error", "message", "file 内容为空");
+
+        if (content == null || content.isBlank()) {
+            return Map.of("status", "error", "message", "未能从文件中提取到文本（若是纯图片扫描版 PDF 需额外接入 OCR）");
         }
         List<String> chunks = chunkText(content, chunkSize, chunkOverlap);
         List<TextSegment> segments = new ArrayList<>();
