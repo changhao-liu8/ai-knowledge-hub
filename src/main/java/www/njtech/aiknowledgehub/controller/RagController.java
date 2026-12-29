@@ -166,7 +166,7 @@ public class RagController {
         if (content.isBlank()){
             return Map.of("status", "error", "message", "file 内容为空");
         }
-        List<String> chunks = chunkText(content, 300, 50);
+        List<String> chunks = chunkText(content, chunkSize, chunkOverlap);
         List<TextSegment> segments = new ArrayList<>();
         for(String chunk:chunks){
             segments.add(TextSegment.from(chunk, Metadata.from("source", fileName)));
